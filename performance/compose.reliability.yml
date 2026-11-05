@@ -1,0 +1,32 @@
+name: project2-reliability
+
+services:
+  postgres:
+    build: ./postgres
+    image: project2-loadtest-postgres:pg17-vector0.8.2
+    environment:
+      POSTGRES_DB: project2_loadtest
+      POSTGRES_USER: loadtest_admin
+      POSTGRES_PASSWORD: ${LOADTEST_POSTGRES_PASSWORD:?테스트 DB 관리자 비밀번호가 필요합니다}
+      LOADTEST_DB_PASSWORD: ${LOADTEST_DB_PASSWORD:?테스트 DB 앱 비밀번호가 필요합니다}
+    ports:
+      - "127.0.0.1:5434:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loadtest_admin -d project2_loadtest"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  valkey:
+    image: valkey/valkey:8.1.9-alpine
+    container_name: project2-reliability-valkey
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6381:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 60

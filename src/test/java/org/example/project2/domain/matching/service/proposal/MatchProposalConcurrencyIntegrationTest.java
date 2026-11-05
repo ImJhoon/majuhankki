@@ -24,10 +24,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.extension.TestWatcher;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -47,6 +51,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
+import java.sql.SQLException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
@@ -58,7 +64,11 @@ import static org.mockito.Mockito.reset;
  * <p>Redis와 WebSocket은 이 테스트의 대상이 아니므로 외부 시스템 호출만 대체하고,
  * 매칭·참여자·채팅방 생성은 실제 데이터베이스에서 수행한다.</p>
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+        "app.matching.waiting-reconcile-initial-delay=1h",
+        "app.matching.proposal-search-initial-delay=1h",
+        "app.matching.proposal-reconcile-initial-delay=1h"
+})
 class MatchProposalConcurrencyIntegrationTest {
     private static final GeometryFactory GEOMETRY_FACTORY =
             new GeometryFactory(new PrecisionModel(), 4326);
@@ -76,6 +86,7 @@ class MatchProposalConcurrencyIntegrationTest {
     @Autowired ChatRoomRepository chatRoomRepository;
     @Autowired MatchProposalLifecycleService lifecycleService;
     @Autowired TransactionTemplate transactionTemplate;
+    @Autowired JdbcTemplate jdbcTemplate;
 
     @MockitoBean RealtimeMatchWaitingStore waitingStore;
     @MockitoBean RealtimeMatchProposalStore proposalStore;
@@ -85,6 +96,32 @@ class MatchProposalConcurrencyIntegrationTest {
     private final Set<UUID> createdUserIds = new HashSet<>();
     private final Set<Long> createdRequestIds = new HashSet<>();
     private final Set<Long> createdProposalIds = new HashSet<>();
+    private final AtomicInteger deadlocks = new AtomicInteger();
+    private final AtomicInteger timeouts = new AtomicInteger();
+    private final AtomicInteger unexpectedErrors = new AtomicInteger();
+    private int duplicateMatches;
+
+    @RegisterExtension
+    final TestWatcher metrics = new TestWatcher() {
+        @Override
+        public void testSuccessful(ExtensionContext context) {
+            report(context, null);
+        }
+
+        @Override
+        public void testFailed(ExtensionContext context, Throwable cause) {
+            report(context, cause);
+        }
+
+        private void report(ExtensionContext context, Throwable cause) {
+            int stateMismatch = cause instanceof AssertionError && duplicateMatches == 0
+                    && deadlocks.get() == 0 && timeouts.get() == 0 && unexpectedErrors.get() == 0 ? 1 : 0;
+            System.out.printf("CONCURRENCY_RESULT scenario=%s duplicateMatches=%d stateMismatches=%d "
+                            + "deadlocks=%d timeouts=%d unexpectedErrors=%d passed=%s%n",
+                    context.getRequiredTestMethod().getName(), duplicateMatches, stateMismatch,
+                    deadlocks.get(), timeouts.get(), unexpectedErrors.get(), cause == null);
+        }
+    };
 
     @BeforeEach
     void setUp() {
@@ -93,10 +130,26 @@ class MatchProposalConcurrencyIntegrationTest {
 
     @AfterEach
     void tearDown() {
-        cleanupFixtures();
+        try {
+            // 각 열의 UNIQUE만으로는 한 요청이 두 열에 걸쳐 중복 사용되는 것을 막지 못합니다.
+            for (Long requestId : createdRequestIds) {
+                int count = jdbcTemplate.queryForObject(
+                        "SELECT count(*) FROM matches WHERE request_1_id = ? OR request_2_id = ?",
+                        Integer.class, requestId, requestId);
+                if (count > 1) {
+                    duplicateMatches++;
+                }
+            }
+            assertThat(duplicateMatches).as("여러 매칭에 중복 사용된 요청 수").isZero();
+            assertThat(deadlocks.get()).as("데드락 건수").isZero();
+            assertThat(timeouts.get()).as("타임아웃 건수").isZero();
+            assertThat(unexpectedErrors.get()).as("예상하지 못한 작업 오류 건수").isZero();
+        } finally {
+            cleanupFixtures();
+        }
     }
 
-    @Test
+    @RepeatedTest(100)
     void twoIndependentTransactionsAcceptingSameProposalCreateOneMatch() throws Exception {
         PairFixture fixture = createPair(Instant.now().plus(Duration.ofMinutes(5)));
         Instant acceptedAt = Instant.now();
@@ -119,7 +172,7 @@ class MatchProposalConcurrencyIntegrationTest {
                 .containsOnly(MatchRequestStatus.MATCHED);
     }
 
-    @Test
+    @RepeatedTest(100)
     void duplicateAcceptanceRetryReturnsExistingMatchedResultWithoutDuplicates() throws Exception {
         PairFixture fixture = createPair(Instant.now().plus(Duration.ofMinutes(5)));
         Instant acceptedAt = Instant.now();
@@ -149,7 +202,7 @@ class MatchProposalConcurrencyIntegrationTest {
         assertThat(afterRetry.chatRoomCount()).isEqualTo(beforeRetry.chatRoomCount());
     }
 
-    @Test
+    @RepeatedTest(100)
     void competingProposalsCannotUseOneRequestTwice() throws Exception {
         CompetitionFixture fixture = createCompetition();
         Instant acceptedAt = Instant.now();
@@ -173,11 +226,11 @@ class MatchProposalConcurrencyIntegrationTest {
                 .as("A 요청 상태: %s, 전체 상태: %s", state.requestStatuses().get(fixture.firstRequestId()), state.requestStatuses())
                 .isEqualTo(MatchRequestStatus.MATCHED);
         assertThat(state.requestStatuses().values())
-                .contains(MatchRequestStatus.MATCHED)
-                .contains(MatchRequestStatus.WAITING);
+                .containsExactlyInAnyOrder(MatchRequestStatus.MATCHED,
+                        MatchRequestStatus.MATCHED, MatchRequestStatus.WAITING);
     }
 
-    @Test
+    @RepeatedTest(100)
     void rejectionRacingWithAcceptanceCannotCreateMatch() throws Exception {
         PairFixture fixture = createPair(Instant.now().plus(Duration.ofMinutes(5)));
         List<DecisionOutcome> outcomes = runConcurrently(
@@ -197,7 +250,7 @@ class MatchProposalConcurrencyIntegrationTest {
         assertThat(state.requestStatuses().values()).containsOnly(MatchRequestStatus.WAITING);
     }
 
-    @Test
+    @RepeatedTest(100)
     void cancellationRacingWithAcceptanceCannotCreateMatch() throws Exception {
         PairFixture fixture = createPair(Instant.now().plus(Duration.ofMinutes(5)));
         List<DecisionOutcome> outcomes = runConcurrently(
@@ -220,7 +273,7 @@ class MatchProposalConcurrencyIntegrationTest {
                 .isEqualTo(MatchRequestStatus.WAITING);
     }
 
-    @Test
+    @RepeatedTest(100)
     void expirationRacingWithAcceptanceCannotCreateMatch() throws Exception {
         Instant expiredAt = Instant.now().minusSeconds(5);
         PairFixture fixture = createPair(expiredAt);
@@ -251,7 +304,7 @@ class MatchProposalConcurrencyIntegrationTest {
             ));
             return new DecisionOutcome(proposal.getStatus(), null);
         } catch (Throwable failure) {
-            return new DecisionOutcome(null, failure);
+            return failedOutcome(failure);
         }
     }
 
@@ -265,7 +318,7 @@ class MatchProposalConcurrencyIntegrationTest {
             ));
             return new DecisionOutcome(proposal.getStatus(), null);
         } catch (Throwable failure) {
-            return new DecisionOutcome(null, failure);
+            return failedOutcome(failure);
         }
     }
 
@@ -275,7 +328,7 @@ class MatchProposalConcurrencyIntegrationTest {
                     lifecycleService.cancelForRequest(proposalId, requestId));
             return new DecisionOutcome(proposal.getStatus(), null);
         } catch (Throwable failure) {
-            return new DecisionOutcome(null, failure);
+            return failedOutcome(failure);
         }
     }
 
@@ -285,8 +338,30 @@ class MatchProposalConcurrencyIntegrationTest {
                     lifecycleService.expire(proposalId, expiredAt));
             return new DecisionOutcome(proposal.getStatus(), null);
         } catch (Throwable failure) {
-            return new DecisionOutcome(null, failure);
+            return failedOutcome(failure);
         }
+    }
+
+    private DecisionOutcome failedOutcome(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException sql) {
+                if ("40P01".equals(sql.getSQLState())) {
+                    deadlocks.incrementAndGet();
+                    return new DecisionOutcome(null, failure);
+                }
+                if ("55P03".equals(sql.getSQLState()) || "57014".equals(sql.getSQLState())) {
+                    timeouts.incrementAndGet();
+                    return new DecisionOutcome(null, failure);
+                }
+            }
+        }
+        if (!(failure instanceof IllegalStateException && Set.of(
+                "진행 중인(PENDING) 제안에 대해서만 결정을 내릴 수 있습니다.",
+                "응답 제한 시간이 만료된 제안입니다."
+        ).contains(failure.getMessage()))) {
+            unexpectedErrors.incrementAndGet();
+        }
+        return new DecisionOutcome(null, failure);
     }
 
     private List<DecisionOutcome> runConcurrently(
@@ -332,7 +407,12 @@ class MatchProposalConcurrencyIntegrationTest {
 
     private DecisionOutcome getWithTimeout(Future<DecisionOutcome> future)
             throws InterruptedException, ExecutionException, TimeoutException {
-        return future.get(20, TimeUnit.SECONDS);
+        try {
+            return future.get(20, TimeUnit.SECONDS);
+        } catch (TimeoutException failure) {
+            timeouts.incrementAndGet();
+            throw failure;
+        }
     }
 
     private void assertSuccessful(List<DecisionOutcome> outcomes) {

@@ -2,6 +2,29 @@
 
 Java 17, Spring Boot 4.0.7, Gradle을 그대로 사용한다. 이번 구성 범위는 전용 DB·Redis와 서버 기동 검증이며, 모의 AI·테스트 사용자 데이터·k6 시나리오는 아직 포함하지 않는다.
 
+## 매칭 동시성·Valkey 복구 검증
+
+실제 PostgreSQL·Valkey를 사용하는 별도 실험은 다음 명령으로 실행한다. Docker가 실행 중이고 `performance/.env.loadtest`의 테스트 전용 비밀값 4개가 준비되어 있어야 한다. 기존 파일은 덮어쓰지 않는다.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File performance/run-reliability.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File performance/run-reliability.ps1 -Suite regression
+```
+
+- 첫 명령은 기존 동시성 6종을 각 100회 실행하고, 복구 시나리오마다 대기 요청 205건과 비교용 비대기 요청 4건을 만든다. 실제 키 삭제·TTL 만료·Valkey 컨테이너 중단·재시작·반복 보정을 검증한다.
+- 전용 Compose 프로젝트는 `project2-reliability`다. PostgreSQL은 `127.0.0.1:5434`, `reliability` 스키마, Valkey는 `127.0.0.1:6381`, DB 0을 사용한다. 기존 `5433/6380` 환경과 분리한다.
+- 최초 측정은 `ddl-auto=update`, 전체 회귀는 `validate`를 사용한다. PostgreSQL 데이터는 tmpfs에 있어 해당 컨테이너가 정지하면 사라진다. 다시 기동한 경우 측정 명령부터 실행한다. Valkey 영속성은 꺼서 재시작 시 전체 캐시 유실을 재현한다.
+- 측정의 Redis 명령 타임아웃은 `200ms`, 전체 회귀는 기본 `3s`다. 스케줄러 초기 지연은 이 실행에서만 1시간으로 설정하고 실제 보정 서비스를 직접 호출한다.
+- 장애 주입 테스트는 `MATCHING_RELIABILITY_TEST=true`일 때만 활성화한다. 스크립트가 해당 값을 일시 설정하며 DB URL·스키마·Valkey 주소·컨테이너 이미지·Compose 소유권을 확인한 뒤 중단한다. 전체 회귀에서는 이미 별도로 실행한 장애 주입 4건을 건너뛴다.
+- XML 원본, 반복별 `concurrency.csv`, 단계별 `recovery.csv`는 Git 제외 경로 `performance/results/reliability-measure/`에 보존한다. 전체 회귀 원본은 `reliability-regression/`, 실행 로그는 `reliability-measure.log`, `reliability-regression.log`다.
+- 5분 DB 대기 만료는 fixture의 DB 시각을 301초 이전으로 설정하고 Valkey 키가 실제 2초 TTL로 만료되는 것을 기다려 검증한다.
+
+측정 수치, 해석 범위와 이력서 문구는 [매칭 신뢰성 검증 결과](매칭_신뢰성_검증_결과.md)에 기록한다. 전용 컨테이너 종료는 다음 명령을 사용한다.
+
+```powershell
+docker compose --env-file performance/.env.loadtest -f performance/compose.reliability.yml stop
+```
+
 ## 구성
 
 | 대상 | 주소 / 이름 |

@@ -17,10 +17,12 @@ import org.example.project2.domain.matching.service.calculation.PersonalityCompa
 import org.example.project2.domain.matching.service.request.embedding.DesiredPersonalityEmbeddingRequestedEvent;
 import org.example.project2.domain.matching.service.proposal.RealtimeMatchRequestWaitingEvent;
 import org.example.project2.domain.matching.service.proposal.MatchProposalLifecycleService;
+import org.example.project2.domain.personality.entity.UserPersonalityProfile;
 import org.example.project2.domain.region.entity.Region;
 import org.example.project2.domain.region.repository.RegionRepository;
 import org.example.project2.domain.region.service.RegionPinValidationResult;
 import org.example.project2.domain.region.service.RegionPinValidator;
+import org.example.project2.domain.user.entity.PersonalityOnboardingStatus;
 import org.example.project2.domain.user.entity.User;
 import org.example.project2.domain.user.entity.UserLocationPreference;
 import org.example.project2.domain.user.repository.UserLocationPreferenceRepository;
@@ -72,10 +74,10 @@ public class RealtimeMatchRequestService {
         User user = findUser(userId);
         requireLocationConsent(userId);
 
-        org.example.project2.domain.personality.entity.UserPersonalityProfile profile =
-                profileRepository.findByUserId(userId).orElse(null);
+        UserPersonalityProfile profile = profileRepository.findByUserId(userId).orElse(null);
+
         if (profile == null
-                || user.getPersonalityOnboardingStatus() != org.example.project2.domain.user.entity.PersonalityOnboardingStatus.COMPLETED
+                || user.getPersonalityOnboardingStatus() != PersonalityOnboardingStatus.COMPLETED
                 || profile.getStyleTags() == null || profile.getStyleTags().isEmpty()) {
             throw new RealtimeMatchRequestException(
                     RealtimeMatchRequestErrorCode.PERSONALITY_PROFILE_REQUIRED

@@ -38,19 +38,13 @@ public class RedisConfig {
             server.setPassword(RedisPassword.of(redisProperties.password()));
         }
 
-        LettuceClientConfiguration clientConfiguration;
-
+        var clientBuilder = LettuceClientConfiguration.builder()
+                .commandTimeout(redisProperties.timeout());
         if (redisProperties.ssl().enabled()) {
-            clientConfiguration = LettuceClientConfiguration.builder()
-                    .useSsl()
-                    .and()
-                    .build();
-        } else {
-            clientConfiguration = LettuceClientConfiguration.builder()
-                    .build();
+            clientBuilder.useSsl();
         }
 
-        return new LettuceConnectionFactory(server, clientConfiguration);
+        return new LettuceConnectionFactory(server, clientBuilder.build());
     }
 
     /*
